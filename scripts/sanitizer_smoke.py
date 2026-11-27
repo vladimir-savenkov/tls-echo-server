@@ -1,6 +1,7 @@
 """Exercise both TLS binaries and a normal server shutdown in sanitizer CI."""
 
 import argparse
+import json
 import signal
 import socket
 import subprocess
@@ -92,6 +93,33 @@ def main():
                         raise RuntimeError("duration mode did not override packet target")
                     if "p99=" not in result.stdout or "MiB/s" not in result.stdout:
                         raise RuntimeError("load metrics missing")
+
+                # JSON report: parse it and check the keys and plausible values.
+                report_path = work / "report.json"
+                result = subprocess.run(
+                    [str(build_dir / "client"), "--host", "localhost", "--port", str(port),
+                     "--clients", "4", "--threads", "2", "--packets", "5",
+                     "--cert", str(cert), "--json", str(report_path),
+                     "--log-file", str(work / "json.log")],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(f"json scenario failed: {result.stdout} {result.stderr}")
+                report = json.loads(report_path.read_text())
+                if report["host"] != "localhost" or report["port"] != port:
+                    raise RuntimeError(f"json report has wrong target: {report}")
+                parameters = report["parameters"]
+                if (parameters["clients"], parameters["threads"], parameters["packets"]) != (4, 2, 5):
+                    raise RuntimeError(f"json report has wrong parameters: {parameters}")
+                results = report["results"]
+                if results["completed_clients"] != 4 or results["packets_received"] != 20:
+                    raise RuntimeError(f"json report has wrong counters: {results}")
+                if results["throughput_packets_per_s"] <= 0 or results["throughput_mib_per_s"] <= 0:
+                    raise RuntimeError(f"json report has wrong throughput: {results}")
+                for section in ("request_latency_us", "setup_latency_us"):
+                    latency = results[section]
+                    if latency["samples"] <= 0 or not 0 < latency["p50"] <= latency["p99"]:
+                        raise RuntimeError(f"json report has wrong {section}: {latency}")
 
                 for binary, options in [
                     ("client", ["--host", "localhost", "--timeout-ms", "0"]),

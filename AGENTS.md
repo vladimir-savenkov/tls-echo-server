@@ -14,7 +14,7 @@
 
 - C++17 (CMake ≥ 3.16, сборка Ninja или Make)
 - Boost.Asio (асинхронный ввод-вывод), Boost.Program_options (CLI),
-  Boost.Thread
+  Boost.Thread, Boost.JSON (отчёт клиента `--json`)
 - OpenSSL (TLS 1.2 и выше: negotiate до 1.3, пол 1.2, RFC 8996)
 - spdlog (асинхронное журналирование: файл + цветной stdout)
 - Python 3 (вспомогательные клиенты и проверки CI)
@@ -176,7 +176,9 @@ CLI создаёт контексты до начала измерения; мн
 `--timeout-ms` (10000), `--payload-size` (0..65535), `--duration` (секунды,
 несовместим с явным `--packets`), `--window` (1..1024, окно pipelining;
 действует только в режиме `--duration`, в счётном режиме принудительно 1),
-`--resume` (session resumption, см. ниже).
+`--resume` (session resumption, см. ниже), `--json <путь>` (машиночитаемый
+отчёт с параметрами прогона и метриками; `-` = stdout; сериализация через
+Boost.JSON — структура `ClientRunReport` + `to_json()` в `src/main_client.cpp`).
 Клиент выводит throughput, MiB/с полезных данных и квантили задержек.
 Полный список — через `--help`.
 

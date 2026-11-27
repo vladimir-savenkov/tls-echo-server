@@ -1,12 +1,15 @@
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
+#include <boost/json.hpp>
 #include <boost/program_options.hpp>
 #include <boost/thread.hpp>
 #include <openssl/ssl.h>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -14,6 +17,96 @@
 #include "logger.h"
 
 namespace po = boost::program_options;
+
+namespace {
+
+// Снимок параметров и итогов прогона: main заполняет структуру по мере
+// сбора метрик, а сериализация и запись отчёта отделены от оркестрации.
+struct ClientRunReport {
+    std::string host;
+    unsigned short port = 0;
+    int clients = 0;
+    int threads = 0;
+    int packets = 0;  // в режиме длительности не имеет смысла — пишется null
+    int duration_s = 0;
+    std::size_t window = 1;
+    std::optional<std::size_t> payload_size;
+    int timeout_ms = 0;
+    bool resume = false;
+    int completed_clients = 0;
+    int resumed_sessions = 0;
+    std::uint64_t packets_received = 0;
+    std::uint64_t bytes_received = 0;
+    std::int64_t elapsed_ms = 0;
+    double seconds = 0;
+    LatencyStats request_latency;
+    LatencyStats setup_latency;
+};
+
+boost::json::object to_json(const ClientRunReport& report) {
+    boost::json::object parameters;
+    parameters["clients"] = report.clients;
+    parameters["threads"] = report.threads;
+    if (report.duration_s > 0) {
+        parameters["packets"] = nullptr;
+        parameters["duration_s"] = report.duration_s;
+    } else {
+        parameters["packets"] = report.packets;
+        parameters["duration_s"] = 0;
+    }
+    parameters["window"] = static_cast<std::uint64_t>(report.window);
+    if (report.payload_size) {
+        parameters["payload_size"] = static_cast<std::uint64_t>(*report.payload_size);
+    } else {
+        parameters["payload_size"] = nullptr;
+    }
+    parameters["timeout_ms"] = report.timeout_ms;
+    parameters["resume"] = report.resume;
+
+    const auto latency_json = [](const LatencyStats& stats) {
+        boost::json::object latency;
+        latency["p50"] = stats.percentile(0.50);
+        latency["p95"] = stats.percentile(0.95);
+        latency["p99"] = stats.percentile(0.99);
+        latency["samples"] = stats.count();
+        return latency;
+    };
+
+    boost::json::object results;
+    results["completed_clients"] = report.completed_clients;
+    results["resumed_sessions"] = report.resumed_sessions;
+    results["packets_received"] = report.packets_received;
+    results["bytes_received"] = report.bytes_received;
+    results["elapsed_ms"] = report.elapsed_ms;
+    results["throughput_packets_per_s"] =
+        static_cast<double>(report.packets_received) / report.seconds;
+    results["throughput_mib_per_s"] =
+        static_cast<double>(report.bytes_received) / (1024 * 1024) / report.seconds;
+    results["request_latency_us"] = latency_json(report.request_latency);
+    results["setup_latency_us"] = latency_json(report.setup_latency);
+
+    boost::json::object json;
+    json["host"] = report.host;
+    json["port"] = report.port;
+    json["parameters"] = std::move(parameters);
+    json["results"] = std::move(results);
+    return json;
+}
+
+// Путь "-" пишет отчёт в stdout (вперемешку с журналом — для разбора
+// лучше файл). false — файл не открылся.
+bool write_json_report(const std::string& path, const boost::json::object& json) {
+    if (path == "-") {
+        std::cout << boost::json::serialize(json) << "\n";
+        return true;
+    }
+    std::ofstream report(path, std::ios::trunc);
+    if (!report) return false;
+    report << boost::json::serialize(json) << "\n";
+    return true;
+}
+
+}  // namespace
 
 // Монолитный main: парсинг, валидация и оркестрация клиентов — единый поток
 // запуска читается целиком; разбиение на помощники сложность не снизит.
@@ -45,6 +138,8 @@ int main(int argc, char* argv[]) {  // NOLINT(readability-function-cognitive-com
             "number of I/O worker threads (positive)")(
             "log-file,l", po::value<std::string>()->default_value("client.log"), "log file path")(
             "log-append", "append to the log file instead of truncating it on start")(
+            "json", po::value<std::string>(),
+            "write a machine-readable JSON report to the given path ('-' for stdout)")(
             "log-level", po::value<std::string>()->default_value("info"), "log level");
 
         po::variables_map vm;
@@ -230,6 +325,35 @@ int main(int argc, char* argv[]) {  // NOLINT(readability-function-cognitive-com
         logger->info("DNS + TCP + TLS, us (upper bounds): p50={:.2f}, p95={:.2f}, p99={:.2f}",
                      setup_latency.percentile(0.50), setup_latency.percentile(0.95),
                      setup_latency.percentile(0.99));
+
+        // --- 4. JSON-отчёт для регрессионных бенчмарков ---
+        if (vm.count("json") > 0) {
+            ClientRunReport report;
+            report.host = host;
+            report.port = port;
+            report.clients = client_count;
+            report.threads = thread_count;
+            report.packets = packet_count;
+            report.duration_s = duration;
+            report.window = effective_window(client_options.run);
+            report.payload_size = client_options.run.payload_size;
+            report.timeout_ms = timeout_ms;
+            report.resume = vm.count("resume") > 0;
+            report.completed_clients = completed_clients;
+            report.resumed_sessions = resumed_clients;
+            report.packets_received = packets_received;
+            report.bytes_received = bytes_received;
+            report.elapsed_ms = elapsed.count();
+            report.seconds = seconds;
+            report.request_latency = request_latency;
+            report.setup_latency = setup_latency;
+            const std::string json_path = vm["json"].as<std::string>();
+            if (!write_json_report(json_path, to_json(report))) {
+                std::cerr << "Cannot open JSON report path: " << json_path << "\n";
+                return 1;
+            }
+            if (json_path != "-") logger->info("JSON report written to {}", json_path);
+        }
         return completed_clients == client_count ? 0 : 1;
 
     } catch (const po::error& e) {

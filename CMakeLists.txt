@@ -26,7 +26,7 @@ if(ENABLE_COVERAGE)
 endif()
 
 # Поиск зависимостей
-find_package(Boost REQUIRED COMPONENTS system thread program_options)
+find_package(Boost REQUIRED COMPONENTS system thread program_options json)
 find_package(OpenSSL REQUIRED)
 find_package(spdlog REQUIRED) # Если ставишь через vcpkg/conan, иначе скачай header-only
 find_package(Threads REQUIRED)
@@ -67,6 +67,7 @@ target_link_libraries(client PRIVATE
     tls_core
     Boost::thread
     Boost::program_options
+    Boost::json
 )
 
 enable_testing()
