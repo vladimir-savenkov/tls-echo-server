@@ -78,7 +78,8 @@ struct PemBundle {
 // Self-signed certificate generated in memory so the test needs no files
 // and cannot collide with developer certificates in the working tree.
 PemBundle make_self_signed_pem(bool expired = false,
-                               const char* names = "DNS:localhost,IP:127.0.0.1") {
+                               const char* names = "DNS:localhost,IP:127.0.0.1",
+                               const char* common_name = "tls-echo-test") {
     PemBundle bundle;
     EVP_PKEY* key = EVP_RSA_gen(2048);
     X509* cert = X509_new();
@@ -95,7 +96,7 @@ PemBundle make_self_signed_pem(bool expired = false,
     X509_gmtime_adj(X509_getm_notAfter(cert), expired ? -60 : 3600);
     X509_NAME* name = X509_get_subject_name(cert);
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               reinterpret_cast<const unsigned char*>("tls-echo-test"), -1, -1, 0);
+                               reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0);
     X509_set_issuer_name(cert, name);
     X509_set_pubkey(cert, key);
     X509_EXTENSION* san =
@@ -123,11 +124,25 @@ PemBundle make_self_signed_pem(bool expired = false,
     return bundle;
 }
 
-boost::asio::ssl::context make_server_context(const PemBundle& pem) {
+// TlsServer владеет контекстом по shared_ptr (ротация сертификата), поэтому
+// фабрика возвращает указатель; peer-потоки ниже разыменовывают его.
+std::shared_ptr<boost::asio::ssl::context> make_server_context(const PemBundle& pem) {
     boost::asio::ssl::context context(boost::asio::ssl::context::tls_server);
     context.use_certificate(boost::asio::buffer(pem.certificate), boost::asio::ssl::context::pem);
     context.use_private_key(boost::asio::buffer(pem.private_key), boost::asio::ssl::context::pem);
-    return context;
+    return std::make_shared<boost::asio::ssl::context>(std::move(context));
+}
+
+// CN сертификата, предъявленного сервером в handshake: маркер того, какой
+// TLS-контекст обслужил соединение (проверка ротации сертификата).
+std::string peer_common_name(boost::asio::ssl::stream<boost::asio::ip::tcp::socket>& stream) {
+    X509* certificate = SSL_get1_peer_certificate(stream.native_handle());
+    if (certificate == nullptr) return {};
+    std::array<char, 256> buffer{};
+    X509_NAME_get_text_by_NID(X509_get_subject_name(certificate), NID_commonName, buffer.data(),
+                              static_cast<int>(buffer.size()));
+    X509_free(certificate);
+    return buffer.data();
 }
 
 boost::asio::ssl::context make_client_context() {
@@ -142,7 +157,7 @@ void test_tls_echo_round_trip() {
     auto logger = make_quiet_debug_logger();
 
     boost::asio::io_context io;
-    boost::asio::ssl::context server_ctx = make_server_context(pem);
+    auto server_ctx = make_server_context(pem);
     boost::asio::ssl::context client_ctx = make_client_context();
 
     TlsServer server(io, server_ctx, 0, logger);  // порт 0 — эфемерный, без коллизий
@@ -175,7 +190,7 @@ void test_pipelined_duration_window() {
     auto logger = make_quiet_debug_logger();
 
     boost::asio::io_context io;
-    boost::asio::ssl::context server_ctx = make_server_context(pem);
+    auto server_ctx = make_server_context(pem);
     boost::asio::ssl::context client_ctx = make_client_context();
 
     TlsServer server(io, server_ctx, 0, logger);  // порт 0 — эфемерный
@@ -210,8 +225,8 @@ void test_tls_session_resumption() {
     auto logger = make_quiet_debug_logger();
 
     boost::asio::io_context io;
-    boost::asio::ssl::context server_ctx = make_server_context(pem);
-    enable_tls_session_cache(server_ctx);
+    auto server_ctx = make_server_context(pem);
+    enable_tls_session_cache(*server_ctx);
     boost::asio::ssl::context client_ctx = make_client_context();
 
     TlsServer server(io, server_ctx, 0, logger);  // порт 0 — эфемерный
@@ -257,12 +272,66 @@ void test_tls_session_resumption() {
     stop_and_drain(io, server);
 }
 
+// Ротация сертификата: reload_ssl_context переключает новые соединения на
+// новый TLS-контекст, а уже установленная сессия продолжает работать на
+// прежнем (её shared_ptr держит старый контекст живым).
+void test_certificate_reload() {
+    const PemBundle old_pem =
+        make_self_signed_pem(false, "DNS:localhost,IP:127.0.0.1", "tls-echo-old");
+    const PemBundle new_pem =
+        make_self_signed_pem(false, "DNS:localhost,IP:127.0.0.1", "tls-echo-new");
+    auto logger = make_quiet_debug_logger();
+
+    boost::asio::io_context io;
+    auto client_ctx = make_client_context();
+    TlsServer server(io, make_server_context(old_pem), 0, logger);
+    // Сервер работает в фоне; raw-клиенты ниже используют только блокирующие
+    // операции и не обращаются к состоянию сессий сервера.
+    std::thread io_thread([&io] { io.run(); });
+
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> before(io, client_ctx);
+    boost::system::error_code ec;
+    before.lowest_layer().connect(
+        {boost::asio::ip::address_v4::loopback(), server.port()}, ec);
+    check(!ec, ("pre-reload client connects: " + ec.message()).c_str());
+    before.handshake(boost::asio::ssl::stream_base::client, ec);
+    check(!ec, ("pre-reload client completes TLS handshake: " + ec.message()).c_str());
+    check(peer_common_name(before) == "tls-echo-old",
+          "connection before reload sees the original certificate");
+
+    server.reload_ssl_context(make_server_context(new_pem));
+
+    // Обмен контекста стоит в очереди control_strand_ раньше accept'а этого
+    // соединения: один поток io разбирает очередь последовательно.
+    boost::asio::ssl::stream<boost::asio::ip::tcp::socket> after(io, client_ctx);
+    after.lowest_layer().connect({boost::asio::ip::address_v4::loopback(), server.port()}, ec);
+    check(!ec, ("post-reload client connects: " + ec.message()).c_str());
+    after.handshake(boost::asio::ssl::stream_base::client, ec);
+    check(!ec, ("post-reload client completes TLS handshake: " + ec.message()).c_str());
+    check(peer_common_name(after) == "tls-echo-new",
+          "connection after reload sees the new certificate");
+
+    // Старая сессия ротацию не замечает: эхо по ней работает после обмена.
+    const auto request = Packet(100U, "payload over the old context").serialize();
+    boost::asio::write(before, boost::asio::buffer(request), ec);
+    check(!ec, ("old session writes after reload: " + ec.message()).c_str());
+    std::vector<char> response(request.size());
+    boost::asio::read(before, boost::asio::buffer(response), ec);
+    check(!ec && response == request, "the pre-reload session still echoes after reload");
+
+    before.lowest_layer().close(ec);
+    after.lowest_layer().close(ec);
+    boost::asio::post(io, [&server] { server.stop(); });
+    io_thread.join();
+    check(server.stats().active == 0, "server drains both pre- and post-reload sessions");
+}
+
 void test_server_rejects_corrupted_payload() {
     const PemBundle pem = make_self_signed_pem();
     auto logger = make_quiet_debug_logger();
 
     boost::asio::io_context io;
-    boost::asio::ssl::context server_ctx = make_server_context(pem);
+    auto server_ctx = make_server_context(pem);
     boost::asio::ssl::context client_ctx = make_client_context();
 
     TlsServer server(io, server_ctx, 0, logger);
@@ -307,7 +376,7 @@ void test_server_rejects_protocol_header_mismatch() {
     // 3 — флаги.
     for (std::size_t offset : {std::size_t{0}, std::size_t{2}, std::size_t{3}}) {
         boost::asio::io_context io;
-        boost::asio::ssl::context server_ctx = make_server_context(pem);
+        auto server_ctx = make_server_context(pem);
         boost::asio::ssl::context client_ctx = make_client_context();
 
         TlsServer server(io, server_ctx, 0, logger);
@@ -544,7 +613,7 @@ void test_client_deadlines() {  // NOLINT(readability-function-cognitive-complex
         auto server_ctx = make_server_context(pem);
         auto client_ctx = make_client_context();
         boost::asio::ip::tcp::acceptor acceptor(io, {boost::asio::ip::tcp::v4(), 0});
-        boost::asio::ssl::stream<boost::asio::ip::tcp::socket> peer(io, server_ctx);
+        boost::asio::ssl::stream<boost::asio::ip::tcp::socket> peer(io, *server_ctx);
         std::array<char, sizeof(PacketHeader)> header{};
         std::vector<char> payload;
         std::vector<char> response;
@@ -604,7 +673,7 @@ void test_transport_write_deadline() {
     auto server_ctx = make_server_context(pem);
     auto client_ctx = make_client_context();
     boost::asio::ip::tcp::acceptor acceptor(io, {boost::asio::ip::tcp::v4(), 0});
-    TlsConnection::Stream peer(io, server_ctx);
+    TlsConnection::Stream peer(io, *server_ctx);
     TlsConnection::Stream socket(io, client_ctx);
     auto strand = boost::asio::make_strand(io);
     TlsConnection connection(socket, strand, logger, 1, std::chrono::milliseconds(150),
@@ -886,6 +955,7 @@ int main() {  // NOLINT(bugprone-exception-escape)
     test_tls_echo_round_trip();
     test_pipelined_duration_window();
     test_tls_session_resumption();
+    test_certificate_reload();
     test_server_rejects_corrupted_payload();
     test_server_rejects_protocol_header_mismatch();
     test_client_reports_connect_failure();

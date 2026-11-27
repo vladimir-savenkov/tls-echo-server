@@ -45,9 +45,12 @@ void enable_tls_session_cache(boost::asio::ssl::context& ssl_context);
 // Владелец хранит сервер до обработки всех операций, включая отменённые.
 class TlsServer {
 public:
-    explicit TlsServer(boost::asio::io_context& io_context, boost::asio::ssl::context& ssl_context,
-                       unsigned short port, std::shared_ptr<spdlog::logger> logger,
-                       ServerOptions options = {});
+    // TLS-контекст передаётся по shared_ptr: ротация сертификата
+    // (reload_ssl_context) заменяет его для новых сессий, а активные
+    // сессии держат свою копию указателя на прежний контекст.
+    explicit TlsServer(boost::asio::io_context& io_context,
+                       std::shared_ptr<boost::asio::ssl::context> ssl_context, unsigned short port,
+                       std::shared_ptr<spdlog::logger> logger, ServerOptions options = {});
     ~TlsServer();
     void run();
     // Мягкая остановка: акцептор закрывается, активным сессиям даётся
@@ -56,6 +59,10 @@ public:
     // Принудительная остановка: акцептор и сокеты всех сессий закрываются
     // немедленно, без ожидания drain. Повторный вызов stop() игнорируется.
     void force_stop();
+    // Замена TLS-контекста для новых сессий (ротация сертификата): обмен
+    // диспетчеризуется на control_strand_, поэтому с созданием сессий в
+    // do_accept не гонится; активные сессии дорабатывают на старом контексте.
+    void reload_ssl_context(std::shared_ptr<boost::asio::ssl::context> new_context);
     unsigned short port() const { return port_; }
     ServerStats stats() const;
 
@@ -67,7 +74,9 @@ private:
     boost::asio::io_context& io_context_;
     boost::asio::strand<boost::asio::io_context::executor_type> control_strand_;
     boost::asio::ip::tcp::acceptor acceptor_;
-    boost::asio::ssl::context& ssl_context_;
+    // Читается только на control_strand_ (do_accept и reload_ssl_context),
+    // поэтому атомарность указателя не нужна.
+    std::shared_ptr<boost::asio::ssl::context> ssl_context_;
     std::shared_ptr<spdlog::logger> logger_;
     boost::asio::steady_timer drain_timer_;
     boost::asio::steady_timer retry_timer_;
@@ -88,9 +97,10 @@ private:
     class Session : public std::enable_shared_from_this<Session> {
     public:
         Session(boost::asio::io_context& io, boost::asio::ip::tcp::socket socket,
-                boost::asio::ssl::context& ssl, std::shared_ptr<spdlog::logger> logger,
-                ServerOptions options, uint64_t session_id, std::atomic<uint64_t>* echoed_packets,
-                std::atomic<uint64_t>* echoed_bytes, std::function<void(EndReason)> on_finished);
+                std::shared_ptr<boost::asio::ssl::context> ssl,
+                std::shared_ptr<spdlog::logger> logger, ServerOptions options, uint64_t session_id,
+                std::atomic<uint64_t>* echoed_packets, std::atomic<uint64_t>* echoed_bytes,
+                std::function<void(EndReason)> on_finished);
         void start();
         void cancel();
 
@@ -107,6 +117,9 @@ private:
         void finish(EndReason reason = EndReason::normal);
 
         boost::asio::strand<boost::asio::io_context::executor_type> strand_;
+        // Сессия владеет своим TLS-контекстом: при ротации сертификата
+        // сервер переключается на новый, а старый доживает вместе с сессией.
+        std::shared_ptr<boost::asio::ssl::context> ssl_context_;
         boost::asio::ssl::stream<boost::asio::ip::tcp::socket> socket_;
         OperationDeadline deadline_;
         std::shared_ptr<spdlog::logger> logger_;

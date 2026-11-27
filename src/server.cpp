@@ -39,16 +39,16 @@ void enable_tls_session_cache(boost::asio::ssl::context& ssl_context) {
     SSL_CTX_set_timeout(context, 300);
 }
 
-TlsServer::TlsServer(boost::asio::io_context& io_context, boost::asio::ssl::context& ssl_context,
-                     unsigned short port, std::shared_ptr<spdlog::logger> logger,
-                     ServerOptions options)
+TlsServer::TlsServer(boost::asio::io_context& io_context,
+                     std::shared_ptr<boost::asio::ssl::context> ssl_context, unsigned short port,
+                     std::shared_ptr<spdlog::logger> logger, ServerOptions options)
     : io_context_(io_context), control_strand_(boost::asio::make_strand(io_context)),
-      acceptor_(io_context), ssl_context_(ssl_context), logger_(std::move(logger)),
+      acceptor_(io_context), ssl_context_(std::move(ssl_context)), logger_(std::move(logger)),
       drain_timer_(control_strand_), retry_timer_(control_strand_), options_(std::move(options)),
       port_(port) {
-    if (options_.max_connections == 0 || options_.max_payload > 65535 ||
+    if (!ssl_context_ || options_.max_connections == 0 || options_.max_payload > 65535 ||
         options_.operation_timeout.count() <= 0 || options_.shutdown_timeout.count() <= 0) {
-        throw std::invalid_argument("Invalid server limits or timeouts");
+        throw std::invalid_argument("Invalid TLS context, server limits or timeouts");
     }
     // Семейство сокета определяется адресом привязки; по умолчанию это IPv4
     // 0.0.0.0 — прежнее поведение. IPv6-адрес включает dual-stack: один
@@ -118,6 +118,19 @@ void TlsServer::force_stop() {
     });
 }
 
+void TlsServer::reload_ssl_context(std::shared_ptr<boost::asio::ssl::context> new_context) {
+    if (!new_context) {
+        throw std::invalid_argument("Reloaded TLS context must not be null");
+    }
+    // Обмен на control_strand_: сессии создаются в do_accept на том же
+    // strand, поэтому accept никогда не увидит полузаменённый указатель.
+    // Старый контекст доживает в shared_ptr своих активных сессий.
+    boost::asio::post(control_strand_, [this, new_context = std::move(new_context)]() mutable {
+        ssl_context_ = std::move(new_context);
+        logger_->info("TLS context reloaded; new sessions use the new certificate");
+    });
+}
+
 void TlsServer::session_finished(uint64_t id, EndReason reason) {
     boost::asio::post(control_strand_, [this, id, reason] {
         sessions_.erase(id);
@@ -180,15 +193,15 @@ void TlsServer::do_accept() {
 }
 
 TlsServer::Session::Session(boost::asio::io_context& io, boost::asio::ip::tcp::socket socket,
-                            boost::asio::ssl::context& ssl, std::shared_ptr<spdlog::logger> logger,
-                            ServerOptions options, uint64_t session_id,
-                            std::atomic<uint64_t>* echoed_packets,
+                            std::shared_ptr<boost::asio::ssl::context> ssl,
+                            std::shared_ptr<spdlog::logger> logger, ServerOptions options,
+                            uint64_t session_id, std::atomic<uint64_t>* echoed_packets,
                             std::atomic<uint64_t>* echoed_bytes,
                             std::function<void(EndReason)> on_finished)
-    : strand_(boost::asio::make_strand(io)), socket_(std::move(socket), ssl), deadline_(strand_),
-      logger_(std::move(logger)), options_(std::move(options)), session_id_(session_id),
-      echoed_packets_(echoed_packets), echoed_bytes_(echoed_bytes),
-      on_finished_(std::move(on_finished)) {
+    : strand_(boost::asio::make_strand(io)), ssl_context_(std::move(ssl)),
+      socket_(std::move(socket), *ssl_context_), deadline_(strand_), logger_(std::move(logger)),
+      options_(std::move(options)), session_id_(session_id), echoed_packets_(echoed_packets),
+      echoed_bytes_(echoed_bytes), on_finished_(std::move(on_finished)) {
     boost::system::error_code endpoint_error;
     const auto remote = socket_.lowest_layer().remote_endpoint(endpoint_error);
     if (!endpoint_error)

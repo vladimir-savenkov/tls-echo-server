@@ -97,38 +97,66 @@ int main(int argc, char* argv[]) {
         // Пол TLS 1.2, потолок открыт: negotiate доходит до TLS 1.3 и выше,
         // поддерживаемых OpenSSL. Фиксация только 1.2 (tlsv12_server) отрезала
         // бы 1-RTT handshake TLS 1.3, влияющий на измеряемую задержку установки
-        // соединения; пол ниже 1.2 недопустим (RFC 8996).
-        boost::asio::ssl::context ssl_context(boost::asio::ssl::context::tls_server);
-        SSL_CTX_set_min_proto_version(ssl_context.native_handle(), TLS1_2_VERSION);
-        // Кеш сессий: resumption ускоряет handshake при массовых
-        // переподключениях клиентов (основной сценарий нагрузки).
-        enable_tls_session_cache(ssl_context);
-
-        ssl_context.use_certificate_file(cert_path, boost::asio::ssl::context::file_format::pem);
-        ssl_context.use_private_key_file(key_path, boost::asio::ssl::context::file_format::pem);
+        // соединения; пол ниже 1.2 недопустим (RFC 8996). Одна фабрика для
+        // стартового контекста и ротации по SIGHUP — настройки не расходятся.
+        // Контекст по shared_ptr: сервер заменяет его при ротации, а активные
+        // сессии держат прежний.
+        const auto make_server_context = [&cert_path, &key_path] {
+            auto context = std::make_shared<boost::asio::ssl::context>(
+                boost::asio::ssl::context::tls_server);
+            SSL_CTX_set_min_proto_version(context->native_handle(), TLS1_2_VERSION);
+            // Кеш сессий: resumption ускоряет handshake при массовых
+            // переподключениях клиентов (основной сценарий нагрузки). Новый
+            // контекст — новый ticket-ключ: ранее выданные ticket'ы после
+            // ротации не принимаются, клиенты штатно проходят полный handshake.
+            enable_tls_session_cache(*context);
+            context->use_certificate_file(cert_path, boost::asio::ssl::context::file_format::pem);
+            context->use_private_key_file(key_path, boost::asio::ssl::context::file_format::pem);
+            return context;
+        };
+        auto ssl_context = make_server_context();
 
         logger->info("SSL Context configured. Cert: {}, Key: {}", cert_path, key_path);
 
         // --- 4. Создание Сервера ---
-        TlsServer server(io_context, ssl_context, port, logger, server_options);
+        TlsServer server(io_context, std::move(ssl_context), port, logger, server_options);
         // Сигналы слушает выделенный io_context в собственном потоке: висящий
         // async_wait не должен держать сетевой io_context, иначе после drain
-        // процесс не смог бы завершиться сам. Первый сигнал запускает мягкий
-        // drain (до --shutdown-timeout-ms), повторный — force_stop без
+        // процесс не смог бы завершиться сам. Первый SIGINT/SIGTERM запускает
+        // мягкий drain (до --shutdown-timeout-ms), повторный — force_stop без
         // ожидания. Обработчик реармится в graceful-ветке, чтобы повторный
         // сигнал во время drain был пойман. stop/force_stop диспетчеризуются
         // на control_strand сервера и безопасны из сигнального потока.
         // Счётчик атомарный — страховка на случай добавления потоков к
         // сигнальному io_context; fetch_add различает первый и повторный
         // сигналы, а порядок stop/force на strand безопасен благодаря
-        // guard stopping_.
+        // guard stopping_. SIGHUP (только POSIX) перезагружает сертификат:
+        // обработчик сигнала исполняется обычным потоком io_context (Asio
+        // self-pipe), поэтому загрузка файлов и аллокации законны; ошибка —
+        // warn в журнал, действующий контекст сохраняется.
         boost::asio::io_context signal_io;
         boost::asio::signal_set signals(signal_io, SIGINT, SIGTERM);
+#ifdef SIGHUP
+        signals.add(SIGHUP);
+#endif
         const auto signal_count = std::make_shared<std::atomic<int>>(0);
         std::function<void(const boost::system::error_code&, int)> on_signal;
-        on_signal = [&server, &signals, signal_count, logger, &on_signal](
-                        const boost::system::error_code& error, int signal) {
+        on_signal = [&server, &signals, signal_count, logger, &on_signal,
+                     &make_server_context](const boost::system::error_code& error, int signal) {
             if (error) return;
+#ifdef SIGHUP
+            if (signal == SIGHUP) {
+                try {
+                    server.reload_ssl_context(make_server_context());
+                    logger->info("Received SIGHUP; TLS certificate reloaded");
+                } catch (const std::exception& reload_error) {
+                    logger->warn("Received SIGHUP but certificate reload failed: {}",
+                                 reload_error.what());
+                }
+                signals.async_wait(on_signal);
+                return;
+            }
+#endif
             if (signal_count->fetch_add(1) == 0) {
                 logger->info("Received signal {}; starting graceful shutdown", signal);
                 server.stop();
