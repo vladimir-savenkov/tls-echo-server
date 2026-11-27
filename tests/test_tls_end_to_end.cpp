@@ -291,8 +291,7 @@ void test_certificate_reload() {
 
     boost::asio::ssl::stream<boost::asio::ip::tcp::socket> before(io, client_ctx);
     boost::system::error_code ec;
-    before.lowest_layer().connect(
-        {boost::asio::ip::address_v4::loopback(), server.port()}, ec);
+    before.lowest_layer().connect({boost::asio::ip::address_v4::loopback(), server.port()}, ec);
     check(!ec, ("pre-reload client connects: " + ec.message()).c_str());
     before.handshake(boost::asio::ssl::stream_base::client, ec);
     check(!ec, ("pre-reload client completes TLS handshake: " + ec.message()).c_str());

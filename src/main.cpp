@@ -102,8 +102,8 @@ int main(int argc, char* argv[]) {
         // Контекст по shared_ptr: сервер заменяет его при ротации, а активные
         // сессии держат прежний.
         const auto make_server_context = [&cert_path, &key_path] {
-            auto context = std::make_shared<boost::asio::ssl::context>(
-                boost::asio::ssl::context::tls_server);
+            auto context =
+                std::make_shared<boost::asio::ssl::context>(boost::asio::ssl::context::tls_server);
             SSL_CTX_set_min_proto_version(context->native_handle(), TLS1_2_VERSION);
             // Кеш сессий: resumption ускоряет handshake при массовых
             // переподключениях клиентов (основной сценарий нагрузки). Новый
@@ -141,8 +141,8 @@ int main(int argc, char* argv[]) {
 #endif
         const auto signal_count = std::make_shared<std::atomic<int>>(0);
         std::function<void(const boost::system::error_code&, int)> on_signal;
-        on_signal = [&server, &signals, signal_count, logger, &on_signal,
-                     &make_server_context](const boost::system::error_code& error, int signal) {
+        on_signal = [&server, &signals, signal_count, logger, &on_signal, &make_server_context](
+                        const boost::system::error_code& error, int signal) {
             if (error) return;
 #ifdef SIGHUP
             if (signal == SIGHUP) {
